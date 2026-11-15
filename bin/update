@@ -18,7 +18,9 @@ budget() {
 
 flags=()
 only=()
-declare -A excluded
+# Retired clients are never dispatched, even when explicitly requested.
+# Their historical ledgers remain readable; no history or shared scanner is removed.
+declare -A excluded=([opencode]=1 [omp]=1)
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,6 +30,10 @@ while [[ $# -gt 0 ]]; do
     [[ $# -ge 2 ]] || { echo "lol.agents: --except requires a provider" >&2; exit 2; }
     excluded[$2]=1
     shift
+    ;;
+  opencode | omp)
+    echo "lol.agents: retired client; collection disabled" >&2
+    exit 2
     ;;
   *) only+=("$1") ;;
   esac
@@ -57,7 +63,7 @@ else
   stock=()
   for agent in "${only[@]}"; do
     case "$agent" in
-    antigravity | grok | hermes | cursor | devin | opencode | 9router | codex | all) ;;
+    antigravity | grok | hermes | cursor | devin | 9router | codex | all) ;;
     *) wanted "$agent" && stock+=("$agent") ;;
     esac
   done
@@ -82,7 +88,7 @@ collect() {
 # codex is plugin-side too: the packaged stock collector still passes
 # `-a untrusted`, which codex 0.154 rejects, so stock writes an empty
 # limits record and the copy in bin/ rewrites it right after.
-for agent in grok antigravity hermes cursor devin opencode 9router codex; do
+for agent in grok antigravity hermes cursor devin 9router codex; do
   wanted "$agent" || continue
   collector="$DIR/omarchy-agent-usage-$agent"
   [[ -x $collector ]] || continue

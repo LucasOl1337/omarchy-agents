@@ -1,5 +1,10 @@
 # Omarchy Agents
 
+OpenCode and OMP are retired in this deployment. The updater excludes their collectors,
+including explicit requests. Existing historical records remain readable so retirement does
+not erase past accounting. Shared Grok/Codex scanners are retained; no client is launched
+by this retirement change.
+
 Richer **Agents** panel for [Omarchy](https://omarchy.org/): one robot icon in the top bar, usage for every harness, All / Hour / Day / Week / Month / Total filters, local project inspection, and a Radar ranking of which quota to burn next.
 
 This is the panel that runs on my Omarchy desktop. Stock `omarchy.agents` only charts Claude, Codex, and Fireworks over the last seven days. This checkout adds:
@@ -9,7 +14,7 @@ This is the panel that runs on my Omarchy desktop. Stock `omarchy.agents` only c
 - **Antigravity** and **Hermes** collectors
 - **Projects** and **live** views: local sessions, compact project rows, on-demand message previews
 - **Radar** tab: ranks live quotas so you know which subscription to burn next (headroom, reset countdown, exhausted pools called out)
-- Grok / OpenCode / 9Router tracking when those session files exist on disk. The **9Router** tab keeps each gateway on its own row. All adds that usage onto the harness model with the same id, after dropping the gateway label, the `cc/`/`cx/` route and the effort suffix. Tempo real **Todos** includes 9Router HTTP clients and still hides 9Router rows that only proxy a harness already indexed (Grok CLI).
+- Grok / 9Router tracking when those session files exist on disk. The **9Router** tab keeps each gateway on its own row. All adds that usage onto the harness model with the same id, after dropping the gateway label, the `cc/`/`cx/` route and the effort suffix. Tempo real **Todos** includes 9Router HTTP clients and still hides 9Router rows that only proxy a harness already indexed (Grok CLI).
 
 ![Radar ranking five subscriptions by weekly headroom](screenshots/radar.png)
 
