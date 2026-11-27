@@ -125,10 +125,20 @@ Item {
     onTriggered: root.runUpdate("normal")
   }
 
+  // Collectors normally finish in well under a minute; one that hangs on a
+  // dead endpoint would park every later refresh in pendingUpdateKind.
+  Timer {
+    id: updateWatchdog
+    interval: 300000
+    onTriggered: if (updateProcess.running) root.forceRefresh()
+  }
+
   Process {
     id: updateProcess
     running: false
     onExited: {
+      updateWatchdog.stop()
+      root.lastUpdateMs = Date.now()
       root.rescanAgents()
       if (root.pendingUpdateKind !== "") {
         var kind = root.pendingUpdateKind
@@ -172,6 +182,21 @@ Item {
     }
     updateProcess.command = updateCommand(kind, agentIds)
     updateProcess.running = true
+    updateWatchdog.restart()
+  }
+
+  readonly property bool updating: updateProcess.running
+  property real lastUpdateMs: 0
+
+  // The panel's refresh button: drop whatever run is in flight (it may be
+  // wedged) and start a full forced one.
+  function forceRefresh() {
+    if (updateProcess.running) {
+      pendingUpdateKind = "force"
+      updateProcess.running = false
+      return
+    }
+    runUpdate("force")
   }
 
   function refresh() { refreshAll(true) }
@@ -218,7 +243,7 @@ Item {
   }
 
   function providerOrder(id) {
-    var order = { claude: 1, codex: 2, grok: 3, antigravity: 4, hermes: 5, fireworks: 6 }
+    var order = { claude: 1, codex: 2, grok: 3, antigravity: 4, hermes: 5, fireworks: 6, cursor: 7, opencode: 8, devin: 9, "9router": 10 }
     return order[id] || 50
   }
 
@@ -230,6 +255,10 @@ Item {
     if (id === "antigravity") return "AGY"
     if (id === "hermes") return "Hermes"
     if (id === "fireworks") return "Fireworks"
+    if (id === "cursor") return "Cursor"
+    if (id === "opencode") return "OpenCode"
+    if (id === "devin") return "Devin"
+    if (id === "9router") return "9Router"
     var text = String(name || id || "")
     var space = text.indexOf(" ")
     return space > 0 ? text.substring(0, space) : text
@@ -248,7 +277,9 @@ Item {
       out.push({
         date: date,
         messageCount: numberValue(day.messageCount),
-        tokensByModel: date === today ? todayModels : ({}),
+        tokensByModel: (day.tokensByModel && Object.keys(day.tokensByModel).length > 0)
+          ? day.tokensByModel
+          : (date === today ? todayModels : ({})),
         prompts: date === today ? numberValue(record.todayPrompts) : 0,
         sessions: date === today ? numberValue(record.todaySessions) : 0
       })
@@ -256,13 +287,56 @@ Item {
     return out
   }
 
-  function addModelTotals(target, source) {
+  function addModelTotals(target, source, canonicalize) {
     if (!source) return
     for (var key in source) {
+      var id = canonicalize ? allModelKey(key, target) : key
       var value = source[key]
-      if (!target[key] || typeof target[key] !== "object") target[key] = emptyTokenBucket()
-      if (value && typeof value === "object") combineObjectNumbers(true, target[key], value)
-      else target[key].inputTokens = numberValue(target[key].inputTokens) + numberValue(value)
+      if (!target[id] || typeof target[id] !== "object") target[id] = emptyTokenBucket()
+      if (value && typeof value === "object") combineObjectNumbers(true, target[id], value)
+      else target[id].inputTokens = numberValue(target[id].inputTokens) + numberValue(value)
+    }
+  }
+
+  // 9Router labels the gateway and the effort (`Sherlocker · cc/claude-opus-5-5(high)`).
+  // All folds that into the harness row with the same model id.
+  function routeTail(id) {
+    var slash = id.indexOf("/")
+    if (slash <= 0) return id
+    var prefix = id.slice(0, slash)
+    if (!/^[a-z][a-z0-9]*$/.test(prefix)) return id
+    return id.slice(slash + 1)
+  }
+
+  function bareModelId(id) {
+    var raw = String(id || "")
+    var sep = raw.indexOf(" · ")
+    if (sep >= 0) raw = raw.slice(sep + 3)
+    raw = routeTail(raw)
+    raw = raw.replace(/\((none|off|auto|ultra|max|xhigh|high|medium|low|minimal)\)$/i, "")
+    raw = raw.replace(/-(none|off|auto|ultra|max|xhigh|high|medium|low|minimal)$/i, "")
+    return raw
+  }
+
+  function allModelKey(id, existing) {
+    // The bare id wins when All already has that model. Otherwise an effort
+    // tag such as gpt-5.6-sol(medium) stays beside gpt-5.6-sol.
+    var bare = bareModelId(id)
+    if (existing && bare && existing[bare]) return bare
+    var raw = String(id || "")
+    var sep = raw.indexOf(" · ")
+    var withoutOrigin = sep >= 0 ? raw.slice(sep + 3) : raw
+    if (existing && existing[withoutOrigin]) return withoutOrigin
+    var routed = routeTail(withoutOrigin)
+    if (existing && existing[routed]) return routed
+    return bare || raw
+  }
+
+  function addTokenMap(target, source, canonicalize) {
+    if (!source) return
+    for (var key in source) {
+      var id = canonicalize ? allModelKey(key, target) : key
+      target[id] = combineNumber(true, target[id], source[key])
     }
   }
 
@@ -280,17 +354,28 @@ Item {
     var totalSessions = 0
     var activeDates = ({})
     var hasPromptStats = false
+    // Harnesses first, then 9Router, so a gateway row joins the model id
+    // that already exists instead of minting a second name.
+    var ordered = []
     for (var i = 0; i < list.length; i++) {
-      var p = list[i]
-      if (!p || p.providerId === "all") continue
+      var provider = list[i]
+      if (!provider || provider.providerId === "all" || provider.providerId === "9router") continue
+      ordered.push(provider)
+    }
+    for (var j = 0; j < list.length; j++) {
+      if (list[j] && list[j].providerId === "9router") ordered.push(list[j])
+    }
+    for (var n = 0; n < ordered.length; n++) {
+      var p = ordered[n]
+      var fromRouter = p.providerId === "9router"
       todayPrompts += numberValue(p.todayPrompts)
       todaySessions += numberValue(p.todaySessions)
       todayTotal += numberValue(p.todayTotalTokens)
       totalPrompts += numberValue(p.totalPrompts)
       totalSessions += numberValue(p.totalSessions)
       if (p.hasPromptStats !== false) hasPromptStats = true
-      addModelTotals(modelUsage, p.modelUsage)
-      combineObjectNumbers(true, todayModels, p.todayTokensByModel)
+      addModelTotals(modelUsage, p.modelUsage, fromRouter)
+      addTokenMap(todayModels, p.todayTokensByModel, fromRouter)
       var recent = p.recentDays || []
       for (var r = 0; r < recent.length; r++) {
         var day = recent[r] || {}
@@ -308,7 +393,7 @@ Item {
         historyByDate[hd].messageCount += numberValue(row.messageCount)
         historyByDate[hd].prompts += numberValue(row.prompts)
         historyByDate[hd].sessions += numberValue(row.sessions)
-        combineObjectNumbers(true, historyByDate[hd].tokensByModel, row.tokensByModel)
+        addTokenMap(historyByDate[hd].tokensByModel, row.tokensByModel, fromRouter)
         if (numberValue(row.messageCount) > 0 || numberValue(row.prompts) > 0) activeDates[hd] = true
       }
     }
@@ -376,10 +461,52 @@ Item {
     }
   }
 
+  // today* is a rolling local-day snapshot. A leftover file (or a
+  // collector that stopped running) keeps yesterday's totals under that
+  // name; the Day filter then paints them as "Today". Only trust those
+  // fields when the record itself is from today.
+  function todayFieldsAreCurrent(record) {
+    if (!record) return false
+    var today = dateString(new Date())
+    var updated = record.updatedAt
+    if (updated) {
+      var parsed = new Date(updated)
+      if (!isNaN(parsed.getTime()) && dateString(parsed) === today) return true
+    }
+    var lists = [record.recentDays, record.history]
+    for (var L = 0; L < lists.length; L++) {
+      var rows = lists[L]
+      if (!Array.isArray(rows)) continue
+      for (var i = 0; i < rows.length; i++) {
+        if (String((rows[i] || {}).date || "") === today) return true
+      }
+    }
+    return false
+  }
+
+  function currentTodayStats(record) {
+    if (todayFieldsAreCurrent(record)) {
+      return {
+        todayPrompts: numberValue(record.todayPrompts),
+        todaySessions: numberValue(record.todaySessions),
+        todayTotalTokens: numberValue(record.todayTotalTokens),
+        todayTokensByModel: record.todayTokensByModel || ({})
+      }
+    }
+    return { todayPrompts: 0, todaySessions: 0, todayTotalTokens: 0, todayTokensByModel: ({}) }
+  }
+
   function displayProvider(record) {
     var stats = syncedStatsFor(String(record.id))
     var synced = !!stats
     var deviceCount = synced ? Number(stats.deviceCount || aggregateData.deviceCount || 0) : 0
+    var localToday = currentTodayStats(record)
+    var today = synced ? {
+      todayPrompts: numberValue(stats.todayPrompts),
+      todaySessions: numberValue(stats.todaySessions),
+      todayTotalTokens: numberValue(stats.todayTotalTokens),
+      todayTokensByModel: stats.todayTokensByModel || ({})
+    } : localToday
 
     return {
       providerId: String(record.id),
@@ -392,21 +519,35 @@ Item {
       // across devices.
       limits: Array.isArray(record.limits) ? record.limits : [],
       tierLabel: String(record.tierLabel || ""),
+      quotaState: String(record.quotaState || ""),
+      accountEmail: String(record.accountEmail || ""),
+      accountName: String(record.accountName || ""),
+      sources: synced && Array.isArray(stats.sources) ? stats.sources : (Array.isArray(record.sources) ? record.sources : []),
+      usageOrigin: String(synced ? (stats.usageOrigin || record.usageOrigin || "") : (record.usageOrigin || "")),
       balance: balanceValue(record.balance),
+      updatedAt: synced ? (stats.updatedAt || record.updatedAt || "") : (record.updatedAt || ""),
 
-      todayPrompts: synced ? numberValue(stats.todayPrompts) : numberValue(record.todayPrompts),
-      todaySessions: synced ? numberValue(stats.todaySessions) : numberValue(record.todaySessions),
-      todayTotalTokens: synced ? numberValue(stats.todayTotalTokens) : numberValue(record.todayTotalTokens),
+      todayPrompts: today.todayPrompts,
+      todaySessions: today.todaySessions,
+      todayTotalTokens: today.todayTotalTokens,
       chipName: chipNameFor(String(record.id), String(record.name || record.id)),
-      todayTokensByModel: synced ? (stats.todayTokensByModel || ({})) : (record.todayTokensByModel || ({})),
+      todayTokensByModel: today.todayTokensByModel,
+      periodTokensByModel: synced ? (stats.periodTokensByModel || ({})) : (record.periodTokensByModel || ({})),
+      todayHours: synced ? (stats.todayHours || []) : (record.todayHours || []),
       recentDays: synced ? (stats.recentDays || []) : (record.recentDays || []),
       history: synthesizeHistory(synced ? {
         history: stats.history,
         recentDays: stats.recentDays,
-        todayTokensByModel: stats.todayTokensByModel,
-        todayPrompts: stats.todayPrompts,
-        todaySessions: stats.todaySessions
-      } : record),
+        todayTokensByModel: today.todayTokensByModel,
+        todayPrompts: today.todayPrompts,
+        todaySessions: today.todaySessions
+      } : {
+        history: record.history,
+        recentDays: record.recentDays,
+        todayTokensByModel: today.todayTokensByModel,
+        todayPrompts: today.todayPrompts,
+        todaySessions: today.todaySessions
+      }),
       totalPrompts: synced ? numberValue(stats.totalPrompts) : numberValue(record.totalPrompts),
       totalSessions: synced ? numberValue(stats.totalSessions) : numberValue(record.totalSessions),
       activeDays: synced ? numberValue(stats.activeDays) : numberValue(record.activeDays),
@@ -711,6 +852,9 @@ Item {
         todaySessions: 0,
         todayTotalTokens: 0,
         todayTokensByModel: ({}),
+        periodTokensByModel: ({ day: ({}), week: ({}), month: ({}) }),
+        todayHours: ({}),
+        sources: ({}),
         recentByDay: recentByDay,
         totalPrompts: 0,
         totalSessions: 0,
@@ -738,9 +882,10 @@ Item {
         // count prompts, so a missing value reads as true.
         acc.hasPromptStats = acc.hasPromptStats || stats.hasPromptStats !== false
         var additive = String(stats.scope || "device") !== "account"
-        acc.todayPrompts = combineNumber(additive, acc.todayPrompts, stats.todayPrompts)
-        acc.todaySessions = combineNumber(additive, acc.todaySessions, stats.todaySessions)
-        acc.todayTotalTokens = combineNumber(additive, acc.todayTotalTokens, stats.todayTotalTokens)
+        var today = currentTodayStats(stats)
+        acc.todayPrompts = combineNumber(additive, acc.todayPrompts, today.todayPrompts)
+        acc.todaySessions = combineNumber(additive, acc.todaySessions, today.todaySessions)
+        acc.todayTotalTokens = combineNumber(additive, acc.todayTotalTokens, today.todayTotalTokens)
         acc.totalPrompts = combineNumber(additive, acc.totalPrompts, stats.totalPrompts)
         acc.totalSessions = combineNumber(additive, acc.totalSessions, stats.totalSessions)
         // Active days overlap between machines, so union the dates rather than
@@ -749,7 +894,41 @@ Item {
         var activeDates = Array.isArray(stats.activeDates) ? stats.activeDates : []
         for (var ad = 0; ad < activeDates.length; ad++) acc.activeDates[String(activeDates[ad])] = true
         acc.activeDays = Math.max(acc.activeDays, numberValue(stats.activeDays))
-        combineObjectNumbers(additive, acc.todayTokensByModel, stats.todayTokensByModel || {})
+        combineObjectNumbers(additive, acc.todayTokensByModel, today.todayTokensByModel)
+        var periodMaps = stats.periodTokensByModel || {}
+        var periodNames = ["day", "week", "month"]
+        for (var pi = 0; pi < periodNames.length; pi++) {
+          var periodName = periodNames[pi]
+          combineObjectNumbers(additive, acc.periodTokensByModel[periodName], periodMaps[periodName] || {})
+        }
+
+        var hours = Array.isArray(stats.todayHours) ? stats.todayHours : []
+        for (var hi = 0; hi < hours.length; hi++) {
+          var hour = hours[hi] || {}
+          var hourLabel = String(hour.label || "")
+          if (hourLabel === "") continue
+          if (!acc.todayHours[hourLabel])
+            acc.todayHours[hourLabel] = { label: hourLabel, messageCount: 0, cost: 0, sources: ({}) }
+          var hourAcc = acc.todayHours[hourLabel]
+          hourAcc.messageCount = combineNumber(additive, hourAcc.messageCount, hour.messageCount)
+          hourAcc.cost = additive ? Number(hourAcc.cost || 0) + Number(hour.cost || 0)
+            : Math.max(Number(hourAcc.cost || 0), Number(hour.cost || 0))
+          combineObjectNumbers(additive, hourAcc.sources, hour.sources || {})
+        }
+
+        var sourceRows = Array.isArray(stats.sources) ? stats.sources : []
+        for (var si = 0; si < sourceRows.length; si++) {
+          var source = sourceRows[si] || {}
+          var sourceLabel = String(source.label || "")
+          if (sourceLabel === "") continue
+          if (!acc.sources[sourceLabel])
+            acc.sources[sourceLabel] = { label: sourceLabel, available: false, requests: 0, tokens: 0, error: "" }
+          var sourceAcc = acc.sources[sourceLabel]
+          sourceAcc.available = sourceAcc.available || source.available === true
+          sourceAcc.requests = combineNumber(additive, sourceAcc.requests, source.requests)
+          sourceAcc.tokens = combineNumber(additive, sourceAcc.tokens, source.tokens)
+          if (!sourceAcc.available && source.error) sourceAcc.error = String(source.error)
+        }
 
         var recent = Array.isArray(stats.recentDays) ? stats.recentDays : []
         for (var r = 0; r < recent.length; r++) {
@@ -774,6 +953,12 @@ Item {
       var recentDays = []
       for (var di = 0; di < dates.length; di++) recentDays.push({ date: dates[di], messageCount: acc.recentByDay[dates[di]] || 0 })
       var providerDevices = Object.keys(acc.devices).sort()
+      var todayHours = []
+      var hourLabels = Object.keys(acc.todayHours).sort()
+      for (var hi = 0; hi < hourLabels.length; hi++) todayHours.push(acc.todayHours[hourLabels[hi]])
+      var sources = []
+      var sourceLabels = Object.keys(acc.sources).sort()
+      for (var si = 0; si < sourceLabels.length; si++) sources.push(acc.sources[sourceLabels[si]])
       outProviders[id] = {
         providerId: acc.providerId,
         providerName: acc.providerName,
@@ -784,6 +969,9 @@ Item {
         todaySessions: acc.todaySessions,
         todayTotalTokens: acc.todayTotalTokens,
         todayTokensByModel: acc.todayTokensByModel,
+        periodTokensByModel: acc.periodTokensByModel,
+        todayHours: todayHours,
+        sources: sources,
         recentDays: recentDays,
         totalPrompts: acc.totalPrompts,
         totalSessions: acc.totalSessions,
@@ -807,6 +995,7 @@ Item {
   // Snapshots keep the field names older Omarchy versions wrote, so a fleet
   // of machines on mixed versions still merges cleanly in both directions.
   function providerSnapshot(record) {
+    var today = currentTodayStats(record)
     return {
       providerId: String(record.id),
       providerName: String(record.name || record.id),
@@ -814,10 +1003,14 @@ Item {
       hasLocalStats: record.hasLocalStats !== false,
       hasPromptStats: record.hasPromptStats !== false,
       scope: String(record.scope || "device"),
-      todayPrompts: numberValue(record.todayPrompts),
-      todaySessions: numberValue(record.todaySessions),
-      todayTotalTokens: numberValue(record.todayTotalTokens),
-      todayTokensByModel: cloneValue(record.todayTokensByModel, ({})),
+      updatedAt: record.updatedAt || "",
+      todayPrompts: today.todayPrompts,
+      todaySessions: today.todaySessions,
+      todayTotalTokens: today.todayTotalTokens,
+      todayTokensByModel: cloneValue(today.todayTokensByModel, ({})),
+      periodTokensByModel: cloneValue(record.periodTokensByModel, ({})),
+      todayHours: cloneValue(record.todayHours, []),
+      sources: cloneValue(record.sources, []),
       recentDays: cloneValue(record.recentDays, []),
       totalPrompts: numberValue(record.totalPrompts),
       totalSessions: numberValue(record.totalSessions),
@@ -872,7 +1065,14 @@ Item {
   // version and title-case the words around it.
   function friendlyModelName(id) {
     if (!id) return "Unknown"
-    var name = String(id).replace(/^claude-/, "").replace(/-\d{8}$/, "")
+    var raw = String(id)
+    var origin = ""
+    var separator = raw.indexOf(" · ")
+    if (separator >= 0) {
+      origin = raw.slice(0, separator + 3)
+      raw = raw.slice(separator + 3)
+    }
+    var name = raw.replace(/^claude-/, "").replace(/-\d{8}$/, "")
     var parts = name.split("-")
     var words = []
     var version = []
@@ -890,6 +1090,6 @@ Item {
       words.push(modelWordCase(part))
     }
     if (version.length > 0) words.push(version.join("."))
-    return words.length > 0 ? words.join(" ") : "Unknown"
+    return origin + (words.length > 0 ? words.join(" ") : "Unknown")
   }
 }

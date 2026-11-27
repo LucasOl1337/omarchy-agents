@@ -35,12 +35,15 @@ wanted() {
 
 status=0
 if (( ${#only[@]} == 0 )); then
-  omarchy-agent-usage-update "${flags[@]}" || status=$?
+  # Stock Codex still launches with `-a untrusted`, which current Codex
+  # rejects. That writes an empty limits record and the radar calls it a
+  # dropped login until this plugin's collector replaces it. Skip it here.
+  omarchy-agent-usage-update "${flags[@]}" --except codex || status=$?
 else
   stock=()
   for agent in "${only[@]}"; do
     case "$agent" in
-    antigravity | grok | hermes | all) ;;
+    antigravity | grok | hermes | cursor | devin | opencode | 9router | codex | all) ;;
     *) stock+=("$agent") ;;
     esac
   done
@@ -62,11 +65,18 @@ collect() {
   mv "$tmp" "$USAGE_DIR/$agent.json"
 }
 
-for agent in grok antigravity hermes; do
+# codex is plugin-side too: the packaged stock collector still passes
+# `-a untrusted`, which codex 0.154 rejects, so stock writes an empty
+# limits record and the copy in bin/ rewrites it right after.
+for agent in grok antigravity hermes cursor devin opencode 9router codex; do
   wanted "$agent" || continue
   collector="$DIR/omarchy-agent-usage-$agent"
   [[ -x $collector ]] || continue
   collect "$collector" "$agent" || status=1
 done
+
+if wanted claude; then
+  "$DIR/omarchy-agent-usage-claude-daily" || status=1
+fi
 
 exit "$status"

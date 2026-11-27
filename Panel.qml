@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Ui
+import "TodayUsage.js" as TodayUsage
 
 Panel {
   id: root
@@ -25,6 +26,7 @@ Panel {
   property string selectedProviderId: ""
   property string period: "week"
   readonly property var periodOptions: [
+    { key: "hour", label: "Hour" },
     { key: "day", label: "Day" },
     { key: "week", label: "Week" },
     { key: "month", label: "Month" },
@@ -38,19 +40,25 @@ Panel {
   readonly property var provider: providers.length > 0 ? providers[providerIndex] : null
 
   property string activeView: "provider"
-  readonly property bool trackingExpanded: activeView !== "provider"
+  readonly property bool trackingExpanded: activeView === "projects" || activeView === "live"
+  readonly property bool radarActive: activeView === "radar"
   readonly property var navigationTabs: {
-    var tabs = [{ id: "all", label: "All" }, { id: "projects", label: "Projetos" }, { id: "live", label: "Tempo real" }]
+    var tabs = [
+      { id: "all", label: "All" },
+      { id: "projects", label: "Projetos" },
+      { id: "live", label: "Tempo real" },
+      { id: "radar", label: "Radar" }
+    ]
     for (var i = 0; i < providers.length; i++) {
       if (providers[i].providerId !== "all")
         tabs.push({ id: providers[i].providerId, label: providers[i].chipName || providers[i].providerName })
     }
     return tabs
   }
-  readonly property string activeTab: trackingExpanded ? activeView : (provider ? provider.providerId : "all")
+  readonly property string activeTab: (trackingExpanded || radarActive) ? activeView : (provider ? provider.providerId : "all")
 
   function selectTab(tab) {
-    if (tab === "projects" || tab === "live") activeView = tab
+    if (tab === "projects" || tab === "live" || tab === "radar") activeView = tab
     else { selectedProviderId = tab; activeView = "provider" }
     cursorActive = false
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -62,8 +70,14 @@ Panel {
   property double nowMs: Date.now()
 
   readonly property var limits: limitWindows(provider)
-  readonly property var models: modelRows(provider, period)
-  readonly property var periodDays: daysForPeriod(provider, period)
+  readonly property var todaySnapshot: TodayUsage.combine(hourData.snapshot, todayProviderSummaries(),
+    function(id, existing) { return usage.allModelKey(id, existing) }, new Date(todayDate() + "T00:00:00").getTime() / 1000)
+  readonly property var models: period === "hour" || period === "day" ? todayModelRows() : modelRows(provider, period)
+  // Both views use one snapshot. Usage without local timestamps is kept
+  // separate in Hour, so folding rows cannot change the Day total.
+  readonly property var periodRows: period === "hour" ? hourlyRows() : period === "day"
+    ? [{ date: todayDate(), messageCount: todaySnapshot.tokens }]
+    : daysForPeriod(provider, period)
   readonly property var headline: bindingWindow(provider)
   readonly property var balance: provider ? (provider.balance || null) : null
   // A prepaid account runs low the way a subscription window fills up: the
@@ -83,9 +97,34 @@ Panel {
   }
 
   function refreshNow() {
-    if (activeView === "projects") projectData.refresh()
-    else if (activeView === "live") liveData.refresh()
-    else usage.refreshAll(true)
+    nowMs = Date.now()
+    if (activeView === "projects") projectData.forceRefresh()
+    else if (activeView === "live") liveData.forceRefresh()
+    else if (activeView === "radar") usage.forceRefresh()
+    else {
+      usage.forceRefresh()
+      if (period === "hour" || period === "day") hourData.forceRefresh()
+    }
+  }
+
+  // Read-only evidence of the code and totals currently loaded by the shell.
+  function diagnostics() {
+    var rowsTotal = 0
+    for (var i = 0; i < periodRows.length; i++) rowsTotal += Number(periodRows[i].messageCount || 0)
+    return JSON.stringify({ version: "1.8.0", provider: provider ? provider.providerId : "all",
+      period: period, todayTokens: todaySnapshot.tokens, rowTokens: rowsTotal,
+      models: todaySnapshot.models, unassigned: todaySnapshot.unassigned,
+      ledgerUpdatedAt: hourData.updatedAt })
+  }
+
+  readonly property bool refreshBusy: usage.updating || ((period === "hour" || period === "day") && hourData.busy)
+
+  // "lido 16:52" next to the button; the hour ledger's own stamp when Hour is
+  // on screen, else the last finished collector run.
+  function lastReadLabel() {
+    var ms = (period === "hour" || period === "day") && hourData.updatedAt > 0 ? hourData.updatedAt * 1000 : usage.lastUpdateMs
+    if (!(ms > 0)) return ""
+    return "lido " + Qt.formatDateTime(new Date(ms), "HH:mm")
   }
 
   function launchAgent() {
@@ -177,6 +216,312 @@ Panel {
     return Math.max(1, minutes) + "m"
   }
 
+  // ---------------------------------------------------------------- radar
+  //
+  // The radar is the five paid subscriptions and nothing else: Claude,
+  // Codex, Grok, Cursor and Antigravity, one weekly pool each. Session
+  // windows are burst headroom, not the quota that decides the week, so
+  // they stay out; model-scoped extra pools (Fable Weekly, Claude / GPT
+  // Weekly) stay out too. Cursor's two model pools are its billing-cycle
+  // quota — it has no session window, so they are its "weekly".
+  //
+  // Rows rank by use-now headroom (1 - percent); when a pool is already
+  // quite full, a sooner reset is a small nudge so you know when it frees.
+  // Exhausted (>= 1.0) always sink, ordered by soonest reset. Alarming
+  // (>= 0.9) sit just above them unless the reset is imminent (< 30m), in
+  // which case the row stays usable and is tagged "quase reset". One of
+  // the five with no windows, no prepaid ledger and no plan name goes to
+  // Sem cota / BYO. A named plan whose percentage did not come back, or a
+  // login that dropped, gets a warning line above the ranking instead, so a
+  // subscription that dropped and returned is not filed as bring-your-own.
+
+  readonly property var radarQuotaRows: buildRadarQuotaRows(nowMs, providers)
+  readonly property var radarByoRows: buildRadarByoRows(providers)
+  readonly property var radarAccountRows: buildRadarAccountRows(providers)
+
+  function shellQuote(value) {
+    return "'" + String(value || "").replace(/'/g, "'\\''") + "'"
+  }
+
+  // Real auth trouble sets both strings. Claude and Codex keep a login hint
+  // in authHelpText even while signed in, so the hint alone is not a drop.
+  function accountAuthBroken(p) {
+    if (!p) return false
+    // A live meter means the account answered. A login hint left in
+    // authHelpText, or a probe that timed out after the last good read,
+    // is not a dropped login.
+    if (String(p.quotaState || "") === "ok") return false
+    var limits = p.limits || []
+    if (limits.length > 0 && String(p.quotaState || "") !== "auth") return false
+    return String(p.usageStatusText || "") !== "" && String(p.authHelpText || "") !== ""
+  }
+
+  function accountLabel(p) {
+    if (!p) return ""
+    var email = String(p.accountEmail || "").trim()
+    var name = String(p.accountName || "").trim()
+    if (email !== "" && name !== "" && email.toLowerCase().indexOf(name.toLowerCase()) < 0)
+      return name + " · " + email
+    return email !== "" ? email : name
+  }
+
+  // The account answered with a plan and no weekly percentage. quotaState
+  // is the collector's word; a tier with an empty ledger means the same
+  // thing on a record written before that field existed.
+  function accountQuotaMissing(p) {
+    if (!p || p.providerId === "all") return false
+    // "Cota não veio" is for a paid subscription whose percentage did not
+    // come back. A local harness or a gateway with a tier label is not that.
+    if (!radarProviderAllowed(p.providerId)) return false
+    var state = String(p.quotaState || "")
+    if (state === "unread") return true
+    if (state === "ok" || state === "auth") return false
+    if (limitWindows(p).length > 0) return false
+    if (p.balance && p.balance.funded > 0) return false
+    return radarTier(p) !== ""
+  }
+
+  function accountReading(p) {
+    if (!p) return ""
+    if (String(p.quotaState || "") === "auth" || accountAuthBroken(p)) return "login caiu"
+    var windows = limitWindows(p)
+    var picked = null
+    for (var w = 0; w < windows.length; w++) {
+      if (!radarWindowAllowed(p.providerId, windows[w])) continue
+      if (!picked || windows[w].percent > picked.percent) picked = windows[w]
+    }
+    if (picked) return picked.title + " " + Math.round(picked.percent * 100) + "%"
+    if (p.balance && p.balance.funded > 0)
+      return formatMoney(p.balance.remaining, p.balance.currency) + " restantes"
+    if (accountQuotaMissing(p)) return "cota não veio"
+    return "sem leitura"
+  }
+
+  function buildRadarAccountRows(list) {
+    var rows = []
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i]
+      if (!p || p.providerId === "all") continue
+      if (!radarProviderAllowed(p.providerId)) continue
+      var tier = radarTier(p)
+      var held = tier !== "" || accountAuthBroken(p) || String(p.quotaState || "") === "auth"
+      var windows = limitWindows(p)
+      for (var w = 0; w < windows.length && !held; w++)
+        if (radarWindowAllowed(p.providerId, windows[w])) held = true
+      if (!held && p.balance && p.balance.funded > 0) held = true
+      if (!held) continue
+      var broken = accountAuthBroken(p) || String(p.quotaState || "") === "auth"
+      // A healthy account is already a ranked row; only trouble earns a line.
+      if (!broken && !accountQuotaMissing(p)) continue
+      rows.push({
+        key: p.providerId,
+        providerId: p.providerId,
+        harness: radarHarness(p),
+        account: accountLabel(p),
+        tier: tier,
+        reading: accountReading(p),
+        action: broken ? "entrar" : "reler",
+        stale: true
+      })
+    }
+    rows.sort(function(a, b) { return String(a.harness).localeCompare(String(b.harness)) })
+    return rows
+  }
+
+  // A dropped login opens the CLI login for that subscription, then rereads
+  // only its quota. Anything else just rereads it.
+  function updateAccount(providerId) {
+    var id = String(providerId || "")
+    var login = ""
+    if (id === "claude") login = "claude auth login"
+    else if (id === "grok") login = "grok login"
+    else if (id === "codex") login = "codex login"
+    else if (id === "cursor") login = "agent login"
+    else if (id === "antigravity") login = "agy"
+    var broken = false
+    for (var i = 0; i < providers.length; i++) {
+      var p = providers[i]
+      if (!p || p.providerId !== id) continue
+      broken = accountAuthBroken(p) || String(p.quotaState || "") === "auth"
+    }
+    if (!root.bar || login === "" || !broken) {
+      usage.runUpdate("force", [id])
+      return
+    }
+    var inner = login + " && " + usage.pluginFile("bin/update") + " --limits-only " + id
+    root.bar.run("omarchy-launch-floating-terminal-with-presentation " + shellQuote(inner))
+  }
+
+  function radarHarness(p) {
+    return p ? String(p.chipName || p.providerName || "") : ""
+  }
+
+  function radarTier(p) {
+    var tier = p ? String(p.tierLabel || "") : ""
+    if (tier === "") return ""
+    return tier.charAt(0).toUpperCase() + tier.slice(1)
+  }
+
+  function radarWindowKind(w) {
+    var title = String((w && w.title) || "").toLowerCase()
+    if (title.indexOf("month") >= 0) return "monthly"
+    if (windowIsLong(title)) return "weekly"
+    if (title.indexOf("session") >= 0) return "session"
+    return "other"
+  }
+
+  // Pool name without the word the whole radar is about: "Weekly" says
+  // nothing, "Gemini Weekly" is the Gemini pool, Cursor's pools keep theirs.
+  function radarPool(title) {
+    var name = String(title || "")
+    if (name.toLowerCase() === "weekly") return ""
+    return name.replace(/\s+weekly$/i, "")
+  }
+
+  // The one line the row needs: what is left and when it comes back.
+  function radarWhy(percent, resetMs, exhausted, alarming, imminent) {
+    var line = exhausted ? "esgotado" : Math.round(Math.max(0, 1 - Number(percent)) * 100) + "% livre"
+    if (!exhausted && alarming && imminent) line += " · quase reset"
+    if (resetMs > 0) line += (exhausted ? " · volta em " : " · reset em ") + formatDuration(resetMs)
+    return line
+  }
+
+  function radarBand(percent, resetMs) {
+    if (percent >= 1.0) return 3
+    var imminent = resetMs > 0 && resetMs < 30 * 60 * 1000
+    if (percent >= 0.9 && !imminent) return 2
+    return 1
+  }
+
+  function radarScore(percent, resetMs, band) {
+    var headroom = Math.max(0, 1 - percent)
+    if (band === 3) return resetMs > 0 ? (1e15 - resetMs) : 0
+    var score = headroom
+    if (percent >= 0.7 && resetMs > 0)
+      score += 0.05 * (1 / (1 + resetMs / 3600000))
+    return score
+  }
+
+  function radarBalanceNote(p) {
+    var b = p ? p.balance : null
+    if (!b) return ""
+    return radarHarness(p) + " · " + formatMoney(b.remaining, b.currency) + " restantes"
+  }
+
+  // Only the five subscriptions the radar is for. Anything else — local
+  // harnesses, BYO gateways, sync-only records — stays out of both lists.
+  function radarProviderAllowed(providerId) {
+    var id = String(providerId || "").toLowerCase()
+    return id === "claude" || id === "codex" || id === "grok" || id === "cursor"
+      || id === "agy" || id === "a01" || id.indexOf("antigravity") >= 0
+  }
+
+  // One weekly pool per provider. "Weekly" is the normalized title every
+  // generic 7-day window lands on; a titled pool ("Fable Weekly") is an
+  // extra the list does not want. Sessions never pass. Antigravity ships
+  // Gemini + Claude/GPT session/weekly pools; only Gemini Weekly matters
+  // for that subscription. Cursor's model pools are its billing-cycle
+  // quota, so both stay.
+  function radarWindowAllowed(providerId, win) {
+    var id = String(providerId || "").toLowerCase()
+    var title = String((win && (win.title || win.label)) || "").toLowerCase()
+    if (id === "antigravity" || id === "agy" || id === "a01" || id.indexOf("antigravity") >= 0)
+      return title.indexOf("gemini") >= 0 && title.indexOf("weekly") >= 0 && title.indexOf("session") < 0
+    if (title.indexOf("session") >= 0) return false
+    if (id === "cursor") return true
+    return title === "weekly"
+  }
+
+  function buildRadarQuotaRows(now, list) {
+    var rows = []
+    var seenBalance = ({})
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i]
+      if (!p || p.providerId === "all") continue
+      if (!radarProviderAllowed(p.providerId)) continue
+      var windows = limitWindows(p)
+      var balance = p.balance || null
+      if (windows.length === 0 && balance && balance.funded > 0) {
+        var used = 1 - (balance.remaining / balance.funded)
+        windows = [limitWindow("Prepaid", used, "", "Prepaid")]
+      }
+      if (windows.length === 0) continue
+      var harness = radarHarness(p)
+      var tier = radarTier(p)
+      var balanceText = ""
+      if (balance && !seenBalance[p.providerId]) {
+        seenBalance[p.providerId] = true
+        balanceText = radarBalanceNote(p)
+      }
+      for (var w = 0; w < windows.length; w++) {
+        var win = windows[w]
+        if (!radarWindowAllowed(p.providerId, win)) continue
+        var percent = Number(win.percent)
+        var resetMs = -1
+        if (win.resetAt !== "") {
+          var at = new Date(win.resetAt).getTime()
+          if (isFinite(at)) resetMs = at - now
+        }
+        var exhausted = percent >= 1.0
+        var imminent = resetMs > 0 && resetMs < 30 * 60 * 1000
+        var alarming = percent >= 0.9
+        var band = radarBand(percent, resetMs)
+        rows.push({
+          key: p.providerId + ":" + win.title + ":" + w,
+          providerId: p.providerId,
+          harness: harness,
+          account: accountLabel(p),
+          tier: tier,
+          title: win.title,
+          kind: radarWindowKind(win),
+          percent: percent,
+          headroom: Math.max(0, 1 - percent),
+          resetMs: resetMs,
+          exhausted: exhausted,
+          alarming: alarming,
+          imminent: imminent,
+          band: band,
+          score: radarScore(percent, resetMs, band),
+          badge: exhausted ? "esgotado" : (alarming && imminent ? "quase reset" : (alarming ? "alarmante" : "")),
+          pool: radarPool(win.title),
+          why: radarWhy(percent, resetMs, exhausted, alarming, imminent),
+          balanceText: w === 0 ? balanceText : ""
+        })
+      }
+    }
+    rows.sort(function(a, b) {
+      if (a.band !== b.band) return a.band - b.band
+      if (b.score !== a.score) return b.score - a.score
+      return String(a.harness).localeCompare(String(b.harness))
+    })
+    return rows
+  }
+
+  function buildRadarByoRows(list) {
+    var rows = []
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i]
+      if (!p || p.providerId === "all") continue
+      if (!radarProviderAllowed(p.providerId)) continue
+      if (limitWindows(p).length > 0) continue
+      if (p.balance && p.balance.funded > 0) continue
+      // A named plan, or a login that dropped, belongs in Contas.
+      if (radarTier(p) !== "" || accountAuthBroken(p) || String(p.quotaState || "") === "auth") continue
+      var today = Number(p.todayTotalTokens || 0)
+      rows.push({
+        key: p.providerId,
+        providerId: p.providerId,
+        harness: radarHarness(p),
+        account: accountLabel(p),
+        tier: radarTier(p),
+        todayTokens: today,
+        why: "sem cota" + (today > 0 ? " · " + usage.formatTokenCount(today) + " tokens hoje" : "")
+      })
+    }
+    rows.sort(function(a, b) { return b.todayTokens - a.todayTokens })
+    return rows
+  }
+
   // ---------------------------------------------------------------- balance
   //
   // Prepaid agents report a credit ledger instead of rate-limit windows: the
@@ -206,13 +551,17 @@ Panel {
   // ---------------------------------------------------------------- content
 
   // The plan you pay for, under the name of the tool it pays for. Limits live
-  // in their own section; the hero just says what this is.
+  // in their own section; the hero just says what this is. A signed-in plan
+  // whose weekly percentage did not come back stays named, with that gap
+  // on the same line, instead of being replaced by a status string.
   function heroMeta(p) {
     if (!p) return ""
-    if (String(p.usageStatusText || "") !== "") return p.usageStatusText
+    if (accountAuthBroken(p)) return String(p.usageStatusText || "")
     var tier = String(p.tierLabel || "")
-    if (tier === "") return "Subscription"
-    return tier.charAt(0).toUpperCase() + tier.slice(1)
+    var label = tier === "" ? "Subscription" : tier.charAt(0).toUpperCase() + tier.slice(1)
+    if (accountQuotaMissing(p)) return label + " · cota não veio"
+    if (String(p.usageStatusText || "") !== "") return p.usageStatusText
+    return label
   }
 
   // Local calendar date, recomputed from nowMs so a panel left open across
@@ -239,6 +588,141 @@ Panel {
     return ""
   }
 
+  // The current hour has to stay in view without scrolling, so the list
+  // keeps at most this many individual hours; the earlier part of the day
+  // folds into one summed row.
+  readonly property int hourlyRowCap: 12
+
+  // Newest hour on top is a preference, so it survives panel and shell
+  // restarts through a small prefs file next to the usage state.
+  property bool hourlyNewestFirst: false
+  readonly property string prefsPath: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") || "") + "/.local/state") + "/omarchy/agents/panel-prefs.json"
+
+  function toggleHourlyOrder() {
+    hourlyNewestFirst = !hourlyNewestFirst
+    prefsFile.setText(JSON.stringify({ hourlyNewestFirst: hourlyNewestFirst }, null, 2) + "\n")
+  }
+
+  // One Panel lives per bar, so a toggle on one monitor reaches the others
+  // through the file watch instead of each instance keeping its own copy.
+  FileView {
+    id: prefsFile
+    path: root.prefsPath
+    watchChanges: true
+    atomicWrites: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      try {
+        var prefs = JSON.parse(text() || "{}")
+        root.hourlyNewestFirst = prefs.hourlyNewestFirst === true
+      } catch (e) {}
+    }
+  }
+
+  // Top entries of one hour's split (models or projects), biggest first,
+  // for the hover tooltip. Beyond the cap the tail folds into "+N outros"
+  // so a busy hour stays readable.
+  function hourSplitLines(title, map, cap) {
+    var names = Object.keys(map || {})
+    if (names.length === 0) return ""
+    names.sort(function (a, b) { return Number(map[b] || 0) - Number(map[a] || 0) })
+    var lines = [title]
+    for (var i = 0; i < names.length && i < cap; i++)
+      lines.push("  " + names[i] + " · " + usage.formatTokenCount(Number(map[names[i]] || 0)))
+    if (names.length > cap) lines.push("  +" + (names.length - cap) + " outros")
+    return "\n" + lines.join("\n")
+  }
+
+  function hourSplits(models, projects) {
+    return hourSplitLines("Modelos", models, 6) + hourSplitLines("Projetos", projects, 5)
+  }
+
+  function mergeSplit(into, part) {
+    for (var name in (part || {})) into[name] = Number(into[name] || 0) + Number(part[name] || 0)
+  }
+
+  function hourRange(start, end) {
+    return Qt.formatDateTime(new Date(start * 1000), "HH:mm") + "–" + Qt.formatDateTime(new Date(end * 1000), "HH:mm")
+  }
+
+  function hourTooltip(range, tokens, calls) {
+    return range + " · " + usage.formatTokenCount(tokens) + " tokens · " + calls + (calls === 1 ? " call" : " calls")
+  }
+
+  // Buckets minted from the ledger carry their own label and tooltip so the
+  // DayRow component can render them without learning about hours.
+  //
+  // Chronological order is kept, but the start of the day folds into a
+  // single row: idle hours at the top (00:00–08:59 on a normal morning)
+  // carry nothing worth a row each, and past hourlyRowCap the oldest hours
+  // with usage fold too. Day totals stay intact either way.
+  function hourlyRows() {
+    var snap = root.todaySnapshot
+    var list = snap.hours || []
+    var idle = 0
+    while (idle < list.length && Number((list[idle] || {}).tokens || 0) <= 0) idle++
+    var fold = Math.max(idle, list.length - hourlyRowCap)
+    // Never fold the current hour; a fold of one row saves nothing.
+    fold = Math.min(fold, list.length - 1)
+    if (fold < 2) fold = 0
+    var out = []
+    if (fold > 0) {
+      var tokens = 0, calls = 0
+      var mergedModels = {}, mergedProjects = {}
+      for (var j = 0; j < fold; j++) {
+        tokens += Number((list[j] || {}).tokens || 0)
+        calls += Number((list[j] || {}).calls || 0)
+        mergeSplit(mergedModels, (list[j] || {}).models)
+        mergeSplit(mergedProjects, (list[j] || {}).projects)
+      }
+      var foldStart = Number((list[0] || {}).start || 0)
+      var foldEnd = Number((list[fold - 1] || {}).start || 0) + 3600
+      var range = hourRange(foldStart, foldEnd)
+      out.push({
+        date: "",
+        messageCount: tokens,
+        current: false,
+        folded: true,
+        label: Qt.formatDateTime(new Date(foldStart * 1000), "HH") + "–" + Qt.formatDateTime(new Date(foldEnd * 1000), "HH"),
+        tooltip: tokens > 0 ? hourTooltip(range, tokens, calls) + hourSplits(mergedModels, mergedProjects) : range + " · sem uso"
+      })
+    }
+    for (var i = fold; i < list.length; i++) {
+      var h = list[i] || {}
+      var start = Number(h.start || 0)
+      var hourTokens = Number(h.tokens || 0)
+      var hourCalls = Number(h.calls || 0)
+      out.push({
+        date: "",
+        messageCount: hourTokens,
+        current: h.current === true,
+        label: Qt.formatDateTime(new Date(start * 1000), "HH:mm"),
+        tooltip: hourTooltip(hourRange(start, start + 3600), hourTokens, hourCalls) + hourSplits(h.models, h.projects)
+      })
+    }
+    if (root.hourlyNewestFirst) out.reverse()
+    for (var u = 0; u < snap.unassigned.length; u++) {
+      var unknown = snap.unassigned[u]
+      out.push({ date: "", messageCount: unknown.tokens, current: false, unassigned: true,
+        label: unknown.label, tooltip: unknown.tooltip })
+    }
+    return out
+  }
+
+  function todayProviderSummaries() {
+    var list = provider && provider.providerId !== "all" ? [provider] : root.providers
+    var out = []
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i]
+      if (!p || p.providerId === "all") continue
+      out.push({ id: p.providerId, name: p.chipName || p.providerName,
+        current: usage.todayFieldsAreCurrent(p), tokens: p.todayTotalTokens,
+        calls: p.todayPrompts, models: periodModelMap(p, "day"), synced: Number(p.syncDeviceCount || 0) > 1 })
+    }
+    return out
+  }
+
   function daysForPeriod(p, kind) {
     if (!p) return []
     if (kind === "total") return []
@@ -253,7 +737,11 @@ Panel {
       if (kind === "month" && Number(row.messageCount || 0) <= 0) continue
       out.push(row)
     }
-    if (kind === "day" && out.length === 0)
+    // Only mint a Today row from todayTotalTokens when that field is
+    // actually for today. A leftover usage file keeps yesterday's total
+    // under the same name; synthesizing it here is how 585k of OpenCode
+    // from Sept 6 showed up as "today".
+    if (kind === "day" && out.length === 0 && usage.todayFieldsAreCurrent && usage.todayFieldsAreCurrent(p))
       out.push({ date: root.todayDate(), messageCount: Number(p.todayTotalTokens || 0) })
     return out
   }
@@ -286,55 +774,56 @@ Panel {
     return n
   }
 
-  function periodDayTokenTotal(p, kind) {
-    var days = daysForPeriod(p, kind)
-    var n = 0
-    for (var i = 0; i < days.length; i++) n += Number((days[i] || {}).messageCount || 0)
-    return n
-  }
-
   // Codex and Claude ship all-time modelUsage plus daily totals, but no
-  // per-day tokensByModel. Hermes and Grok do. All used to walk the merged
-  // history once, so Hermes's 23M of GPT-6 Astra hid Codex's ~1B of the same
-  // model. Sum each harness on its own, then combine.
+  // per-day tokensByModel. Hermes and Grok do. Cursor's modelUsage is the
+  // current billing cycle. Sum each harness on its own, then combine — and
+  // never substitute all-time/cycle modelUsage for a bounded period. That
+  // fallback is how 1B of Grok Bot showed up under Day.
   function periodModelMap(p, kind) {
     if (!p) return {}
     if (p.providerId === "all") {
       var combined = ({})
       var list = root.providers || []
+      var routers = []
       for (var i = 0; i < list.length; i++) {
         var child = list[i]
         if (!child || child.providerId === "all") continue
+        if (child.providerId === "9router") {
+          routers.push(child)
+          continue
+        }
         var part = periodModelMap(child, kind)
         for (var id in part) addTokenValue(combined, id, part[id])
+      }
+      for (var r = 0; r < routers.length; r++) {
+        var routerPart = periodModelMap(routers[r], kind)
+        for (var rid in routerPart)
+          addTokenValue(combined, usage.allModelKey(rid, combined), routerPart[rid])
       }
       return combined
     }
     if (kind === "total") return p.modelUsage || ({})
+    var explicit = p.periodTokensByModel || ({})
+    if (explicit[kind] && Object.keys(explicit[kind]).length > 0) return explicit[kind]
     var start = periodStartDate(kind)
+    var today = root.todayDate()
     var hist = p.history || []
-    var usage = ({})
+    var tokenUsage = ({})
+    var todayCovered = false
     for (var h = 0; h < hist.length; h++) {
       var row = hist[h] || {}
       var date = String(row.date || "")
       if (start !== "" && date < start) continue
       var models = row.tokensByModel || ({})
-      for (var mid in models) addTokenValue(usage, mid, models[mid])
+      var before = usageMapTotal(tokenUsage)
+      for (var mid in models) addTokenValue(tokenUsage, mid, models[mid])
+      if (date === today && usageMapTotal(tokenUsage) > before) todayCovered = true
     }
-    var fromHistory = usageMapTotal(usage)
-    var fromDays = periodDayTokenTotal(p, kind)
-    if (fromHistory > 0 && (fromDays <= 0 || fromHistory >= fromDays * 0.85))
-      return usage
-    if (kind === "day") {
-      var today = p.todayTokensByModel || ({})
-      var mapped = ({})
-      for (var tid in today) addTokenValue(mapped, tid, today[tid])
-      if (usageMapTotal(mapped) > 0) return mapped
-      if (fromDays <= 0 && Number(p.todayTotalTokens || 0) <= 0) return ({})
+    if (!todayCovered && usage.todayFieldsAreCurrent && usage.todayFieldsAreCurrent(p)) {
+      var todayModels = p.todayTokensByModel || ({})
+      for (var tid in todayModels) addTokenValue(tokenUsage, tid, todayModels[tid])
     }
-    var fallback = p.modelUsage || ({})
-    if (usageMapTotal(fallback) > 0) return fallback
-    return usage
+    return tokenUsage
   }
 
   function dayName(date) {
@@ -371,8 +860,7 @@ Panel {
     return peak
   }
 
-  function modelRows(p, kind) {
-    var usageByModel = periodModelMap(p, kind || "week")
+  function modelRowsFromUsage(usageByModel, cap) {
     var rows = []
     for (var id in usageByModel) {
       var bucket = usageByModel[id] || {}
@@ -392,8 +880,21 @@ Panel {
       })
     }
     rows.sort(function(a, b) { return b.total - a.total })
-    var cap = (kind === "total" || (p && p.providerId === "all")) ? 12 : 8
     return rows.slice(0, cap)
+  }
+
+  function modelRows(p, kind) {
+    var cap = (kind === "total" || (p && p.providerId === "all")) ? 12 : 8
+    return modelRowsFromUsage(periodModelMap(p, kind || "week"), cap)
+  }
+
+  // The ledger keeps one total per model (no in/out/cache split), which is
+  // the same shape a plain numeric tokensByModel entry already has.
+  function todayModelRows() {
+    var map = ({})
+    var models = root.todaySnapshot.models || ({})
+    for (var id in models) addTokenValue(map, id, models[id])
+    return modelRowsFromUsage(map, provider && provider.providerId === "all" ? 12 : 8)
   }
 
   function modelTooltip(row) {
@@ -409,12 +910,26 @@ Panel {
   // Only speaks up when the numbers cover more than this machine.
   function footerText() {
     if (usage.syncStatusText !== "") return usage.syncStatusText
+    if (provider && provider.providerId === "9router" && (provider.sources || []).length > 0) {
+      var sourceBits = []
+      var sources = provider.sources || []
+      for (var si = 0; si < sources.length; si++) {
+        var source = sources[si] || {}
+        var label = String(source.label || "")
+        if (!label) continue
+        sourceBits.push(label + (source.available === false ? " unavailable" : " " + usage.formatTokenCount(Number(source.tokens || 0))))
+      }
+      if (sourceBits.length > 0) return sourceBits.join(" · ")
+    }
     if (provider && provider.providerId === "all") {
-      var tokens = 0
-      var rows = root.models
-      for (var i = 0; i < rows.length; i++) tokens += Number(rows[i].total || 0)
-      var label = root.period === "day" ? "today" : root.period === "week" ? "this week" : root.period === "month" ? "this month" : "all time"
-      return usage.formatTokenCount(tokens) + " tokens " + label + " · every harness"
+      // The list on screen is capped. Sum the whole map, or a new model
+      // name makes the footer shrink even though nothing was deleted.
+      var tokens = usageMapTotal(periodModelMap(provider, root.period === "hour" ? "day" : root.period))
+      var label = root.period === "hour" ? "today" : root.period === "day" ? "today" : root.period === "week" ? "this week" : root.period === "month" ? "this month" : "all time"
+      var shown = root.models.length
+      var full = modelRowsFromUsage(periodModelMap(provider, root.period === "hour" ? "day" : root.period), 100000).length
+      var extra = full > shown ? (" · " + shown + " de " + full + " modelos") : ""
+      return usage.formatTokenCount(tokens) + " tokens " + label + " · every harness" + extra
     }
     if (provider && provider.syncEnabled && provider.syncDeviceCount > 0)
       return "Merged from " + provider.syncDeviceCount + " device" + (provider.syncDeviceCount === 1 ? "" : "s")
@@ -456,6 +971,7 @@ Panel {
   implicitHeight: button.implicitHeight
 
   onProviderIndexChanged: if (panelFlick) panelFlick.contentY = 0
+  onActiveViewChanged: if (panelFlick) panelFlick.contentY = 0
   onOpenedChanged: if (opened) {
     cursorActive = false
     nowMs = Date.now()
@@ -474,6 +990,15 @@ Panel {
     active: root.opened && root.activeView === "live"
     live: true
     period: "day"
+  }
+
+  // Switching Hour/Day retains the same read instead of changing sources.
+  TrackingData {
+    id: hourData
+    active: root.opened && root.activeView === "provider" && (root.period === "hour" || root.period === "day")
+    hours: 24
+    today: true
+    provider: "all"
   }
 
   Main {
@@ -499,6 +1024,7 @@ Panel {
     function toggle(): void { root.toggle() }
     function refresh(): string { root.refreshNow(); return "ok" }
     function next(): string { root.selectProvider(root.providerIndex + 1); return "ok" }
+    function diagnostics(): string { return root.diagnostics() }
   }
 
   BarIconButton {
@@ -523,7 +1049,8 @@ Panel {
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(root.trackingExpanded ? Style.space(900) : Style.space(380))
     // Taller than the control panels on purpose: this one is a dashboard, and
-    // the whole point is reading limits and history without scrolling.
+    // the whole point is reading limits and history without scrolling. The
+    // Radar gets the same room: its ranking sits under the tab grid.
     contentHeight: root.trackingExpanded ? panel.fittedContentHeight(Style.space(560), Style.space(600)) : panel.fittedContentHeight(column.implicitHeight, Style.space(640))
 
     PanelKeyCatcher {
@@ -532,7 +1059,7 @@ Panel {
 
       onMoveRequested: function(dx, dy) {
         if (root.trackingExpanded) { expandedTracking.scrollBy(dy); return }
-        if (dx !== 0) {
+        if (dx !== 0 && !root.radarActive) {
           root.cursorActive = true
           root.selectProvider(root.providerIndex + dx)
         }
@@ -553,7 +1080,8 @@ Panel {
           }
           return
         }
-        if (t === "1" || t === "d" || t === "D") root.period = "day"
+        if (t === "h" || t === "H") root.period = "hour"
+        else if (t === "1" || t === "d" || t === "D") root.period = "day"
         else if (t === "2" || t === "w" || t === "W") root.period = "week"
         else if (t === "3" || t === "m" || t === "M") root.period = "month"
         else if (t === "4" || t === "t" || t === "T") root.period = "total"
@@ -588,22 +1116,57 @@ Panel {
         boundsBehavior: Flickable.StopAtBounds
         flickableDirection: Flickable.VerticalFlick
         interactive: contentHeight > height
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        ScrollBar.vertical: ScrollBar {
+          id: panelScrollBar
+          policy: ScrollBar.AsNeeded
+          padding: 0
+        }
 
         Column {
           id: column
-          width: panelFlick.width
+          // Inset so meters/captions never sit under the scrollbar thumb.
+          width: panelFlick.width - Style.space(14)
           spacing: Style.space(12)
 
           // ---------- Hero: provider mark · name · plan ----------
           PanelHero {
             id: hero
-            visible: !!root.provider
+            visible: !!root.provider && !root.radarActive
             width: parent.width
             title: root.provider ? root.provider.providerName : ""
             meta: root.heroMeta(root.provider)
             foreground: root.foreground
             fontFamily: root.fontFamily
+
+            // Forces a full reread: kills a wedged collector and rescans the
+            // ledger, so the hours catch up without restarting the shell.
+            trailingControl: Component {
+              Row {
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.refreshBusy ? "atualizando…" : root.lastReadLabel()
+                  visible: text !== ""
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                PanelActionButton {
+                  anchors.verticalCenter: parent.verticalCenter
+                  iconText: "↻"
+                  bordered: true
+                  enabled: !root.refreshBusy
+                  tooltipText: "Atualizar agora (R)"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.body
+                  onClicked: root.refreshNow()
+                }
+              }
+            }
 
             iconComponent: Component {
               Item {
@@ -665,9 +1228,33 @@ Panel {
             width: parent.width
           }
 
+          Radar {
+            visible: root.radarActive
+            width: parent.width
+            quotaRows: root.radarQuotaRows
+            byoRows: root.radarByoRows
+            accountRows: root.radarAccountRows
+            refreshing: root.refreshBusy
+            readLabel: root.refreshBusy ? "atualizando…" : root.lastReadLabel()
+            foreground: root.foreground
+            dim: root.dim
+            urgent: root.urgent
+            track: root.track
+            fontFamily: root.fontFamily
+            onRefreshRequested: root.refreshNow()
+            onAccountUpdateRequested: function(providerId) { root.updateAccount(providerId) }
+          }
+
           // ---------- Status ----------
+          // Only an auth or endpoint problem earns the alarm surface. Cursor
+          // rides a healthy status line in usageStatusText with no help text,
+          // while the stock Claude and Codex collectors always ship a login
+          // hint in authHelpText even when signed in. A real problem sets
+          // both, so the box needs both.
           BorderSurface {
-            visible: !!root.provider && String(root.provider.usageStatusText || "") !== ""
+            visible: !root.radarActive && !!root.provider
+              && String(root.provider.usageStatusText || "") !== ""
+              && String(root.provider.authHelpText || "") !== ""
             width: parent.width
             implicitHeight: statusText.implicitHeight + Style.spacing.xl * 2
             color: root.alpha(root.urgent, 0.10)
@@ -692,13 +1279,13 @@ Panel {
 
           // ---------- Balance / limits ----------
           PanelSeparator {
-            visible: balanceSection.visible || limitsSection.visible
+            visible: !root.radarActive && (balanceSection.visible || limitsSection.visible)
             foreground: root.foreground
           }
 
           Column {
             id: balanceSection
-            visible: !!root.balance
+            visible: !root.radarActive && !!root.balance
             width: parent.width
             spacing: Style.space(10)
 
@@ -761,7 +1348,7 @@ Panel {
 
           Column {
             id: limitsSection
-            visible: root.limits.length > 0
+            visible: !root.radarActive && root.limits.length > 0
             width: parent.width
             spacing: Style.space(10)
 
@@ -784,13 +1371,13 @@ Panel {
 
           // ---------- Period ----------
           PanelSeparator {
-            visible: periodSwitch.visible
+            visible: !root.radarActive && periodSwitch.visible
             foreground: root.foreground
           }
 
           Row {
             id: periodSwitch
-            visible: !!root.provider
+            visible: !root.radarActive && !!root.provider
             width: parent.width
             spacing: Style.spacing.md
 
@@ -819,14 +1406,15 @@ Panel {
 
           // ---------- Usage ----------
           PanelSeparator {
-            visible: usageSection.visible
+            visible: !root.radarActive && usageSection.visible
             foreground: root.foreground
           }
 
           Column {
             id: usageSection
             visible: {
-              var list = root.periodDays
+              if (root.radarActive) return false
+              var list = root.periodRows
               for (var i = 0; i < list.length; i++)
                 if (Number(list[i].messageCount || 0) > 0) return true
               return false
@@ -834,19 +1422,47 @@ Panel {
             width: parent.width
             spacing: Style.spacing.md
 
-            readonly property var days: root.periodDays
+            readonly property var days: root.periodRows
             readonly property real peak: {
               var list = days
               var high = 0
-              for (var i = 0; i < list.length; i++) high = Math.max(high, Number(list[i].messageCount || 0))
+              for (var i = 0; i < list.length; i++) {
+                // A folded morning sums several hours; letting it set the
+                // peak would squash every real hour bar.
+                if (list[i].folded === true || list[i].unassigned === true) continue
+                high = Math.max(high, Number(list[i].messageCount || 0))
+              }
               return Math.max(1, high)
             }
 
-            PanelSectionHeader {
+            Item {
               width: parent.width
-              text: root.period === "day" ? "TOKENS TODAY" : root.period === "month" ? "TOKENS BY DAY (MONTH)" : "TOKENS BY DAY"
-              foreground: root.foreground
-              fontFamily: root.fontFamily
+              implicitHeight: Math.max(usageHeader.implicitHeight, hourOrderButton.visible ? hourOrderButton.implicitHeight : 0)
+
+              PanelSectionHeader {
+                id: usageHeader
+                anchors.left: parent.left
+                anchors.right: hourOrderButton.visible ? hourOrderButton.left : parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.period === "hour" ? "TOKENS BY HOUR (TODAY)" : root.period === "day" ? "TOKENS TODAY" : root.period === "month" ? "TOKENS BY DAY (MONTH)" : "TOKENS BY DAY"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              // Newest-first flips the list so the running hour sits on top
+              // and the next one lands above it when it starts.
+              PanelActionButton {
+                id: hourOrderButton
+                visible: root.period === "hour"
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: root.hourlyNewestFirst ? "↓" : "↑"
+                tooltipText: root.hourlyNewestFirst ? "Mais recente em cima · clique para ordem cronológica" : "Ordem cronológica · clique para mais recente em cima"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.toggleHourlyOrder()
+              }
             }
 
             Repeater {
@@ -860,21 +1476,45 @@ Panel {
                 day: modelData
                 ratio: Number(modelData.messageCount || 0) / usageSection.peak
                 // By date, not by position: the Claude stats-cache fallback can
-                // hand us a window that stops short of today.
-                today: String(modelData.date || "") === root.todayDate()
+                // hand us a window that stops short of today. Hourly buckets
+                // flag their in-progress hour instead.
+                today: modelData.current === true || String(modelData.date || "") === root.todayDate()
               }
             }
           }
 
+          Text {
+            visible: !root.radarActive && (root.period === "hour" || root.period === "day") && root.todaySnapshot.unassigned.length > 0
+            width: parent.width
+            wrapMode: Text.WordWrap
+            text: (root.todaySnapshot.unassigned.some(function(row) { return row.provider === "9router" })
+              ? "9Router usa o dia de cada serviço. " : "")
+              + "Uso sem horário local aparece separado em Hour."
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            visible: !root.radarActive && root.period === "hour" && !usageSection.visible
+            width: parent.width
+            text: hourData.error !== "" ? "Falha ao atualizar"
+              : (hourData.busy || !hourData.snapshot.hours ? "Lendo registros…" : "Sem registros hoje")
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+
           // ---------- Models ----------
           PanelSeparator {
-            visible: modelSection.visible
+            visible: !root.radarActive && modelSection.visible
             foreground: root.foreground
           }
 
           Column {
             id: modelSection
-            visible: root.models.length > 0
+            visible: !root.radarActive && root.models.length > 0
             width: parent.width
             spacing: Style.spacing.md
 
@@ -901,7 +1541,7 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
-            visible: text !== ""
+            visible: !root.radarActive && text !== ""
             width: parent.width
             topPadding: Style.space(2)
             text: root.footerText()
@@ -1032,14 +1672,15 @@ Panel {
     Text {
       id: dayLabel
       textFormat: Text.PlainText
-      text: root.dayLabel(dayRow.day ? dayRow.day.date : "", dayRow.today)
+      text: dayRow.day && dayRow.day.label ? dayRow.day.label : root.dayLabel(dayRow.day ? dayRow.day.date : "", dayRow.today)
       color: dayRow.today ? root.foreground : root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: dayRow.today
       anchors.left: parent.left
       anchors.verticalCenter: parent.verticalCenter
-      width: Style.space(52)
+      width: dayRow.day && dayRow.day.unassigned ? Math.min(implicitWidth, dayRow.width * 0.65) : Style.space(52)
+      elide: Text.ElideRight
     }
 
     Rectangle {
@@ -1090,7 +1731,7 @@ Panel {
 
     PanelToolTip {
       visible: dayHover.containsMouse
-      text: root.dayTooltip(dayRow.day, dayRow.today)
+      text: dayRow.day && dayRow.day.tooltip ? dayRow.day.tooltip : root.dayTooltip(dayRow.day, dayRow.today)
       fontFamily: root.fontFamily
     }
   }

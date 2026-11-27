@@ -79,7 +79,61 @@ def workspace_names():
 
 
 WORKSPACES = workspace_names()
-REVISION = hashlib.sha256(json.dumps(WORKSPACES, sort_keys=True).encode()).hexdigest() + ':4'
+REVISION = hashlib.sha256(json.dumps(WORKSPACES, sort_keys=True).encode()).hexdigest() + ':5'
+# 9Router backends that already have a harness collector. DailyWork and other
+# HTTP clients use the Codex connection without writing ~/.codex/sessions.
+PASSTHROUGH_BACKENDS = frozenset({'grok-cli', 'grok', 'xai', 'anthropic', 'claude'})
+
+
+def normalize_model(value):
+    return re.sub(r'[^a-z0-9]+', '-', str(value or '').lower()).strip('-')
+
+
+def dailywork_root():
+    return Path(os.environ.get('OMARCHY_DAILYWORK_ROOT', HOME / 'Projects/DailyWork'))
+
+
+@lru_cache(maxsize=1)
+def dailywork_missions():
+    missions = []
+    private = dailywork_root() / 'LucasOL' / 'Private'
+    if not private.is_dir():
+        return missions
+    for path in private.glob('*/missoes/*/supervisor.json'):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError, TypeError):
+            continue
+        started, updated = stamp(data.get('iniciadoEm')), stamp(data.get('atualizadoEm'))
+        if not updated:
+            continue
+        frente = path.parents[2].name
+        missions.append(dict(
+            frente=frente, session=path.parent.name, model=normalize_model(data.get('modelo')),
+            cwd=str(dailywork_root()), started=started, updated=updated,
+            caller='DailyWork / ' + frente,
+        ))
+    missions.sort(key=lambda item: item['updated'], reverse=True)
+    return missions
+
+
+def attribute_direct(model, ts, fallback_caller):
+    wanted, when = normalize_model(model), stamp(ts)
+    if not when:
+        return '', fallback_caller, 'Diretório da sessão'
+    for mission in dailywork_missions():
+        if wanted and mission['model'] and wanted != mission['model']:
+            continue
+        start = mission['started'] or (mission['updated'] - 6 * 3600)
+        if start - 60 <= when <= mission['updated'] + 180:
+            return mission['cwd'], mission['caller'], 'Missão DailyWork'
+    return '', fallback_caller, 'Diretório da sessão'
+
+
+def provider_clause(provider):
+    if provider == 'all':
+        return "(provider != '9router' OR coalesce(json_extract(data,'$.kind'), 'call') != 'proxy')", []
+    return 'provider=?', [provider]
 
 
 def event(identity, provider, session, model, cwd, ts, inp, out, read=0, write=0,
@@ -238,9 +292,37 @@ def db_events(path, provider):
                 meta = json.loads(row['meta'] or '{}')
                 if not isinstance(meta, dict):
                     meta = {}
-                yield event(row['id'], provider, meta.get('sessionId', ''), row['model'], meta.get('cwd', ''),
+                backend = str(row['provider'] or '')
+                kind = 'proxy' if backend.lower() in PASSTHROUGH_BACKENDS else 'call'
+                caller = meta.get('caller') or ('9Router / ' + backend if backend else '9Router')
+                cwd = meta.get('cwd', '')
+                origin = 'Diretório da sessão'
+                if not cwd and kind == 'call':
+                    cwd, caller, origin = attribute_direct(row['model'], row['timestamp'], caller)
+                yield event(row['id'], provider, meta.get('sessionId', ''), row['model'], cwd,
                             row['timestamp'], row['promptTokens'], row['completionTokens'],
-                            caller=meta.get('caller') or '9Router / ' + str(row['provider'] or ''), status=row['status'])
+                            kind=kind, caller=caller, status=row['status'], project_origin=origin)
+        elif provider == 'devin':
+            seen = set()
+            for row in db.execute('''SELECT m.session_id, m.created_at, m.chat_message, s.working_directory, s.model AS session_model
+                    FROM message_nodes m JOIN sessions s ON s.id=m.session_id WHERE IFNULL(s.hidden,0)=0 ORDER BY m.row_id'''):
+                try:
+                    message = json.loads(row['chat_message'])
+                except (TypeError, ValueError):
+                    continue
+                metadata = (message or {}).get('metadata') or {}
+                metrics = metadata.get('metrics') or {}
+                if message.get('role') != 'assistant' or not metrics:
+                    continue
+                identity = str(metadata.get('request_id') or message.get('message_id') or f"{row['session_id']}:{row['created_at']}")
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                yield event(identity, provider, row['session_id'], metadata.get('generation_model') or row['session_model'],
+                            row['working_directory'], row['created_at'], metrics.get('input_tokens'), metrics.get('output_tokens'),
+                            metrics.get('cache_read_tokens'), metrics.get('cache_creation_tokens'), caller='Devin',
+                            status=metadata.get('finish_reason'), duration=metrics.get('total_time_ms'),
+                            message={'session': row['session_id'], 'before': row['created_at']})
 
 
 def sources():
@@ -253,7 +335,8 @@ def sources():
     for path in [HOME / '.hermes/state.db', *(HOME / '.hermes/profiles').glob('*/state.db')]:
         if path.exists():
             yield path, 'hermes', db_events
-    for provider, path in [('opencode', HOME / '.local/share/opencode/opencode.db'), ('9router', HOME / '.9router/db/data.sqlite')]:
+    for provider, path in [('opencode', HOME / '.local/share/opencode/opencode.db'), ('9router', HOME / '.9router/db/data.sqlite'),
+                           ('devin', HOME / '.local/share/devin/cli/sessions.db')]:
         if path.exists():
             yield path, provider, db_events
 
@@ -343,6 +426,16 @@ class Previews:
                         (row['session'], row['timestamp'])).fetchone()
                     if found:
                         text = found[0] or ''
+                elif row['provider'] == 'devin':
+                    found = self.connection(source).execute('''SELECT chat_message FROM message_nodes
+                        WHERE session_id=? AND created_at<=? AND json_extract(chat_message,'$.role')='user'
+                        ORDER BY created_at DESC, row_id DESC LIMIT 1''',
+                        (ref.get('session'), number(ref.get('before')))).fetchone()
+                    if found:
+                        try:
+                            text = text_content((json.loads(found[0]) or {}).get('content'))
+                        except (ValueError, TypeError):
+                            text = ''
                 elif row['provider'] == 'opencode' and ref.get('parent'):
                     db = self.connection(source)
                     chunks = []
@@ -363,24 +456,82 @@ class Previews:
         return out
 
 
+def project_name(pid):
+    return WORKSPACES.get(pid, Path(pid).name) if pid else 'Sem projeto'
+
+
+def hourly(db, args, errors, counts, metrics=None):
+    now = datetime.now().astimezone()
+    current = now.replace(minute=0, second=0, microsecond=0)
+    if getattr(args, 'today', False):
+        # Midnight to the current hour: the panel's Hour period is "today by
+        # hour", not a rolling window that opens on yesterday's 18:00 at 17:00.
+        first = current.replace(hour=0)
+        window = current.hour + 1
+    else:
+        window = max(1, min(24 * 7, int(args.hours or 24)))
+        first = current - timedelta(hours=window - 1)
+    clauses, params = ['timestamp>=?', 'timestamp<=?'], [first.timestamp(), now.timestamp()]
+    extra, extra_params = provider_clause(args.provider)
+    clauses.append(extra)
+    params.extend(extra_params)
+    where = ' AND '.join(clauses)
+    buckets = {}
+    models = {}
+    by_provider = {}
+    total = calls = 0
+    for ts, tokens, n_calls, model, pid, provider in db.execute(f'SELECT timestamp,tokens,calls,model,project,provider FROM events WHERE {where}', params):
+        start = datetime.fromtimestamp(ts).replace(minute=0, second=0, microsecond=0).timestamp()
+        bucket = buckets.setdefault(start, dict(tokens=0, calls=0, models={}, projects={}))
+        bucket['tokens'] += tokens
+        bucket['calls'] += n_calls
+        # Per-bucket splits so the hour tooltip can say which models and
+        # projects burned it.
+        bucket['models'][model] = bucket['models'].get(model, 0) + tokens
+        name = project_name(pid)
+        bucket['projects'][name] = bucket['projects'].get(name, 0) + tokens
+        models[model] = models.get(model, 0) + tokens
+        part = by_provider.setdefault(provider, dict(tokens=0, calls=0, models={}, hours={}))
+        part['tokens'] += tokens
+        part['calls'] += n_calls
+        part['models'][model] = part['models'].get(model, 0) + tokens
+        hour = part['hours'].setdefault(start, dict(start=start, tokens=0, calls=0, models={}, projects={}))
+        hour['tokens'] += tokens
+        hour['calls'] += n_calls
+        hour['models'][model] = hour['models'].get(model, 0) + tokens
+        hour['projects'][name] = hour['projects'].get(name, 0) + tokens
+        total += tokens
+        calls += n_calls
+    hours = []
+    for i in range(window):
+        start = (first + timedelta(hours=i)).timestamp()
+        bucket = buckets.get(start) or dict(tokens=0, calls=0, models={}, projects={})
+        hours.append(dict(start=start, tokens=bucket['tokens'], calls=bucket['calls'],
+                          models=bucket['models'], projects=bucket['projects'],
+                          current=start == current.timestamp()))
+    for part in by_provider.values():
+        part['hours'] = [part['hours'][start] for start in sorted(part['hours'])]
+    return dict(updatedAt=time.time(), provider=args.provider, windowHours=window, hours=hours, byProvider=by_provider,
+                models=models, tokens=total, calls=calls, errors=errors, sources=counts,
+                scan=metrics or {})
+
+
 def snapshot(db, args, errors, counts, metrics=None):
     since = 0
     if args.period != 'total':
         days = {'day': 0, 'week': 6, 'month': 29}[args.period]
         since = (datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days)).timestamp()
     clauses, params = ['timestamp>=?'], [since]
-    if args.provider == 'all':
-        clauses.append("provider != '9router'")
-    else:
-        clauses.append('provider=?')
-        params.append(args.provider)
+    extra, extra_params = provider_clause(args.provider)
+    clauses.append(extra)
+    params.extend(extra_params)
     if args.search:
         clauses.append('(instr(lower(data), lower(?)) > 0)')
         params.append(args.search)
     where = ' AND '.join(clauses)
     projects = []
     for pid, total, calls, last in db.execute(f'SELECT project,sum(tokens),sum(calls),max(timestamp) FROM events WHERE {where} GROUP BY project ORDER BY sum(tokens) DESC', params):
-        projects.append(dict(id=pid, name=WORKSPACES.get(pid, Path(pid).name) if pid else 'Sem projeto', tokens=total, calls=calls, lastSeen=last))
+        projects.append(dict(id=pid, name=project_name(pid), tokens=total, calls=calls, lastSeen=last))
     if args.project != '*':
         where += ' AND project=?'
         params.append(args.project)
@@ -410,6 +561,10 @@ def details(db, identity):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--period', choices=['day', 'week', 'month', 'total'], default='week')
+    parser.add_argument('--hours', type=int, default=0, metavar='N',
+                        help='per-hour buckets for the last N hours instead of the projects/rows snapshot')
+    parser.add_argument('--today', action='store_true',
+                        help='with --hours: bucket from local midnight to the current hour instead of the last N hours')
     parser.add_argument('--provider', default='all')
     parser.add_argument('--project', default='*')
     parser.add_argument('--search', default='')
@@ -428,7 +583,8 @@ def main():
         with sqlite3.connect(STATE / 'ledger.sqlite') as db:
             init_db(db)
             errors, counts, metrics = scan(db)
-            print(json.dumps(snapshot(db, args, errors, counts, metrics), ensure_ascii=False))
+            out = hourly(db, args, errors, counts, metrics) if args.hours else snapshot(db, args, errors, counts, metrics)
+            print(json.dumps(out, ensure_ascii=False))
 
 
 if __name__ == '__main__':

@@ -1,14 +1,17 @@
 # Omarchy Agents
 
-Richer **Agents** panel for [Omarchy](https://omarchy.org/): one robot icon in the top bar, usage for every harness, All / Day / Week / Month / Total filters, and local project inspection.
+Richer **Agents** panel for [Omarchy](https://omarchy.org/): one robot icon in the top bar, usage for every harness, All / Hour / Day / Week / Month / Total filters, local project inspection, and a Radar ranking of which quota to burn next.
 
 This is the panel that runs on my Omarchy desktop. Stock `omarchy.agents` only charts Claude, Codex, and Fireworks over the last seven days. This checkout adds:
 
 - **All** tab that sums every harness
-- **Day / Week / Month / Total** token filters
+- **Hour / Day / Week / Month / Total** token filters (Hour reads per-event buckets from the local tracking ledger, so it covers the agents with local session files)
 - **Antigravity** and **Hermes** collectors
 - **Projects** and **live** views: local sessions, compact project rows, on-demand message previews
-- Grok / OpenCode / 9Router tracking when those session files exist on disk
+- **Radar** tab: ranks live quotas so you know which subscription to burn next (headroom, reset countdown, exhausted pools called out)
+- Grok / OpenCode / 9Router tracking when those session files exist on disk. The **9Router** tab keeps each gateway on its own row. All adds that usage onto the harness model with the same id, after dropping the gateway label, the `cc/`/`cx/` route and the effort suffix. Tempo real **Todos** includes 9Router HTTP clients and still hides 9Router rows that only proxy a harness already indexed (Grok CLI).
+
+![Radar ranking five subscriptions by weekly headroom](screenshots/radar.png)
 
 Plugin id: `lol.agents` (so it can sit beside stock `omarchy.agents` without colliding).
 
@@ -39,6 +42,8 @@ On refresh the plugin runs stock `omarchy-agent-usage-update` (Claude, Codex, Fi
 | `grok` | SuperGrok weekly pool + local session tokens |
 | `antigravity` | Gemini / Claude / GPT quotas via `agy` |
 | `hermes` | Tokens by model from local Hermes sessions |
+| `9router` | Federated Local + Railway usage from the local gateway API, with local DB fallback |
+| `codex` | Overrides stock: packaged `-a untrusted` fails on codex 0.154 |
 
 The panel also **displays** any JSON record already in `~/.local/state/omarchy/agents/usage/` (Grok, OpenCode, …).
 

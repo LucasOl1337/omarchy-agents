@@ -52,6 +52,39 @@ def grok_home() -> Path:
   return expand_path(os.environ.get("GROK_HOME") or "~/.grok")
 
 
+def read_usage_record(name: str) -> dict[str, Any]:
+  state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+  path = Path(state) / "omarchy" / "agents" / "usage" / name
+  try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return {}
+  return data if isinstance(data, dict) else {}
+
+
+def local_account() -> dict[str, str]:
+  """Email and name from the local Grok auth file. Tokens stay out of the record."""
+  found = {"accountEmail": "", "accountName": ""}
+  path = grok_home() / "auth.json"
+  try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return found
+  entries = data.values() if isinstance(data, dict) else []
+  for entry in entries:
+    if not isinstance(entry, dict):
+      continue
+    email = str(entry.get("email") or "").strip()
+    name = str(entry.get("first_name") or entry.get("name") or "").strip()
+    if email or name:
+      if email:
+        found["accountEmail"] = email
+      if name:
+        found["accountName"] = name
+      break
+  return found
+
+
 def opencode_db_path() -> Path:
   return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "opencode" / "opencode.db"
 
@@ -402,6 +435,7 @@ def scan_sessions(sessions_root: Path) -> tuple[dict[str, Any], bool]:
   today_sessions: set[str] = set()
   active_days: set[str] = set()
   counted: set[tuple[str, str]] = set()
+  history_models: dict[str, dict[str, int]] = {}
   prompts = 0
   today_prompts = 0
   today_total = 0
@@ -433,6 +467,8 @@ def scan_sessions(sessions_root: Path) -> tuple[dict[str, Any], bool]:
       bucket["outputTokens"] += output_tokens
       bucket["cacheReadInputTokens"] += cache_read
       bucket["cacheCreationInputTokens"] += cache_write
+      by_model = history_models.setdefault(day, {})
+      by_model[model] = by_model.get(model, 0) + total
       if day in recent:
         recent[day] += total
       if day == today:
@@ -450,6 +486,14 @@ def scan_sessions(sessions_root: Path) -> tuple[dict[str, Any], bool]:
   stats["activeDays"] = len(active_days)
   stats["activeDates"] = sorted(active_days)
   stats["recentDays"] = [{"date": day, "messageCount": recent[day]} for day in recent_dates]
+  stats["history"] = [
+    {
+      "date": day,
+      "messageCount": sum(by_model.values()),
+      "tokensByModel": by_model,
+    }
+    for day, by_model in sorted(history_models.items())
+  ]
   return stats, complete
 
 
@@ -670,6 +714,11 @@ def parse_billing(payload: dict[str, Any]) -> dict[str, Any]:
     "usageStatusText": "",
     "authHelpText": "",
     "balance": None,
+    # ok: a window or a prepaid ledger came back.
+    # unread: the account is signed in and named a plan, but the weekly
+    # percentage was not in the reply. Unified billing started omitting
+    # creditUsagePercent; that is not the same as having no subscription.
+    "quotaState": "",
   }
   if not isinstance(payload, dict):
     return result
@@ -707,6 +756,10 @@ def parse_billing(payload: dict[str, Any]) -> dict[str, Any]:
     or payload.get("subscription_tier_display")
     or config.get("subscription_tier_display")
   ) or plan_label(str(payload.get("subscriptionTier") or config.get("subscriptionTier") or ""))
+  if result["limits"] or result.get("balance") is not None:
+    result["quotaState"] = "ok"
+  elif result["tierLabel"]:
+    result["quotaState"] = "unread"
   return result
 
 
@@ -717,6 +770,7 @@ def collect_limits() -> dict[str, Any]:
     "usageStatusText": "",
     "authHelpText": AUTH_HELP,
     "balance": None,
+    "quotaState": "",
   }
   grok = grok_command()
   if not grok:
@@ -772,6 +826,7 @@ def collect_limits() -> dict[str, Any]:
       if code in (401, 403) or any(marker in lowered for marker in auth_markers):
         result["usageStatusText"] = "Sign-in expired"
         result["authHelpText"] = AUTH_HELP
+        result["quotaState"] = "auth"
         return result
       result["usageStatusText"] = "Grok limits unavailable"
       result["authHelpText"] = text
@@ -787,14 +842,25 @@ def collect_limits() -> dict[str, Any]:
     result.update(parsed)
     result["authHelpText"] = ""
     return result
-  except TimeoutError as exc:
-    result["usageStatusText"] = "Grok limits unavailable"
-    result["authHelpText"] = f"Grok billing timed out ({exc}). Local Grok stats are still shown."
+  except TimeoutError:
+    # A slow billing probe is not a signed-out account. Leaving the login
+    # hint in place made the radar say "login caiu" over a healthy plan.
+    result["usageStatusText"] = "Cota do Grok não respondeu"
+    result["authHelpText"] = ""
+    result["quotaState"] = "unread"
     result["retryAdvised"] = True
     return result
   except Exception as exc:
-    result["usageStatusText"] = "Grok limits unavailable"
-    result["authHelpText"] = str(exc)
+    text = str(exc)
+    lowered = text.lower()
+    if any(marker in lowered for marker in ("unauthorized", "unauthenticated", "not logged", "log in", "sign-in", "sign in")):
+      result["usageStatusText"] = "Sign-in expired"
+      result["authHelpText"] = AUTH_HELP
+      result["quotaState"] = "auth"
+    else:
+      result["usageStatusText"] = "Cota do Grok não respondeu"
+      result["authHelpText"] = ""
+      result["quotaState"] = "unread"
     result["retryAdvised"] = True
     return result
   finally:
@@ -835,11 +901,24 @@ def main() -> int:
     "usageStatusText": limits["usageStatusText"],
     "authHelpText": limits["authHelpText"],
     "limits": limits["limits"],
+    "quotaState": limits.get("quotaState") or "",
   }
   if limits.get("retryAdvised"):
     record["retryAdvised"] = True
   if limits.get("balance") is not None:
     record["balance"] = limits["balance"]
+  record.update(local_account())
+  if not has_limits and record.get("quotaState") != "auth":
+    previous = read_usage_record("grok.json")
+    if previous.get("limits"):
+      record["limits"] = previous.get("limits") or []
+      if not record.get("tierLabel"):
+        record["tierLabel"] = str(previous.get("tierLabel") or "")
+      record["quotaState"] = "ok"
+      record["usageStatusText"] = ""
+      record["authHelpText"] = ""
+      if previous.get("balance") is not None and record.get("balance") is None:
+        record["balance"] = previous.get("balance")
   record.update(stats)
   print(json.dumps(record, separators=(",", ":"), sort_keys=True))
   return 0
